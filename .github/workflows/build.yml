@@ -1,0 +1,275 @@
+name: Build LiBwrt 25.12-NSS for JDCloud AX1800 Pro (Arthur)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "上游版本 (填 latest-release 自动拉最新正式版如 v25.12.2，或填分支名 25.12-nss)"
+        required: true
+        type: string
+        default: "latest-release"
+      use_lzma_kernel:
+        description: "使用 LZMA 压缩内核 (仅在默认 gzip 内核超 6MB 编译报错时开启，U-Boot 2.0 已验证支持)"
+        required: false
+        type: boolean
+        default: false
+      publish_release:
+        description: "编译完成后自动发布到本仓库 GitHub Releases (方便直接下载)"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ax1800-pro-libwrt-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve LiBwrt source ref
+        id: resolve
+        env:
+          INPUT_REF: ${{ inputs.source_ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$INPUT_REF" = "latest-release" ]; then
+            TAG=$(curl -fsSL \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              https://api.github.com/repos/LiBwrt/LibWrt/releases/latest \
+              | jq -r '.tag_name')
+            if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then
+              echo "未能获取最新正式版 Tag，回退到 25.12-nss 分支"
+              TAG="25.12-nss"
+            fi
+          else
+            TAG="$INPUT_REF"
+          fi
+          BUILD_DATE=$(date -u +"%Y%m%d-%H%M")
+          echo "ref=$TAG" >> "$GITHUB_OUTPUT"
+          echo "build_date=$BUILD_DATE" >> "$GITHUB_OUTPUT"
+          echo "将编译 LiBwrt/LibWrt @ $TAG (构建号: $BUILD_DATE)"
+
+      - name: Free runner disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h
+
+      - name: Install OpenWrt build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint \
+            binutils bison build-essential bzip2 ccache cmake \
+            cpio curl device-tree-compiler fastjar flex gawk \
+            gettext gcc-multilib g++-multilib git gperf \
+            haveged help2man intltool jq libelf-dev libglib2.0-dev \
+            libgmp-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses-dev libreadline-dev libfuse-dev libssl-dev \
+            libtool lrzsz genisoimage msmtp ninja-build \
+            p7zip-full patch pkgconf python3 python3-pip \
+            qemu-utils rsync scons squashfs-tools subversion \
+            swig texinfo uglifyjs upx-ucl unzip wget xmlto xxd \
+            zlib1g-dev zstd
+
+      - name: Clone LiBwrt/LibWrt
+        env:
+          REF: ${{ steps.resolve.outputs.ref }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --single-branch --branch "$REF" \
+            https://github.com/LiBwrt/LibWrt.git openwrt
+          echo "SOURCE_COMMIT=$(git -C openwrt rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Prepare feeds (PassWall2 + MosDNS v5)
+        working-directory: openwrt
+        run: |
+          bash "$GITHUB_WORKSPACE/scripts/prepare-feeds.sh"
+
+      - name: Apply custom defaults and optional LZMA kernel
+        working-directory: openwrt
+        env:
+          USE_LZMA_KERNEL: ${{ inputs.use_lzma_kernel }}
+        run: |
+          bash "$GITHUB_WORKSPACE/scripts/customize.sh"
+
+      - name: Load seed.config and run pre-build safety verification
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          cp "$GITHUB_WORKSPACE/config/seed.config" .config
+          make defconfig
+
+          echo ">>> [前置校验] 检查全部核心包与内核模块是否成功选中"
+          REQUIRED_PKGS=(
+            "TARGET_qualcommax_ipq60xx_DEVICE_jdcloud_re-ss-01"
+            "PACKAGE_kmod-usb-acm"
+            "PACKAGE_kmod-usb-serial-ch341"
+            "PACKAGE_kmod-usb-serial-cp210x"
+            "PACKAGE_kmod-tun"
+            "PACKAGE_kmod-nft-tproxy"
+            "PACKAGE_kmod-nft-socket"
+            "PACKAGE_kmod-inet-diag"
+            "PACKAGE_kmod-sched-cake"
+            "PACKAGE_kmod-qca-nss-drv"
+            "PACKAGE_kmod-qca-nss-ecm"
+            "PACKAGE_kmod-qca-nss-drv-qdisc"
+            "PACKAGE_kmod-veth"
+            "PACKAGE_kmod-br-netfilter"
+            "PACKAGE_luci-app-passwall2"
+            "PACKAGE_sing-box"
+            "PACKAGE_luci-app-mosdns"
+            "PACKAGE_luci-app-sqm"
+            "PACKAGE_sqm-scripts-nss"
+            "PACKAGE_luci-app-ddns-go"
+            "PACKAGE_luci-app-acme"
+            "PACKAGE_acme-acmesh-dnsapi"
+            "PACKAGE_dufs"
+            "PACKAGE_luci-theme-argon"
+            "PACKAGE_zram-swap"
+          )
+
+          MISSING=0
+          for sym in "${REQUIRED_PKGS[@]}"; do
+            if ! grep -q "^CONFIG_${sym}=y$" .config; then
+              echo "❌ 缺失必须配置项: CONFIG_${sym}=y"
+              MISSING=1
+            fi
+          done
+
+          # 确认未错误编入重型冗余包
+          for forbidden in PACKAGE_xray-core PACKAGE_samba4-server PACKAGE_luci-app-homeproxy PACKAGE_dnsmasq; do
+            if grep -q "^CONFIG_${forbidden}=y$" .config; then
+              echo "❌ 检测到应排除的包被误选: CONFIG_${forbidden}=y"
+              MISSING=1
+            fi
+          done
+
+          # 确认 Docker 本体为 =m (离线包) 而非 =y
+          if grep -q "^CONFIG_PACKAGE_dockerd=y$" .config; then
+            echo "❌ dockerd 被设为 =y，预期应为 =m（不常驻省内存）"
+            MISSING=1
+          fi
+
+          if [ "$MISSING" -ne 0 ]; then
+            echo "前置配置校验失败，已提前终止，避免浪费编译时间。"
+            exit 1
+          fi
+          echo "✅ 所有核心模块、驱动与精简规则校验通过！"
+
+      - name: Download source tarballs
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          make download -j8
+          find dl -size -1024c -exec ls -l {} \; -exec rm -f {} \;
+
+      - name: Compile firmware
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          echo ">>> 使用 $(nproc) 线程开始编译..."
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Post-build safety checks & collect outputs
+        run: |
+          set -euo pipefail
+          TARGET_DIR="openwrt/bin/targets/qualcommax/ipq60xx"
+          PKG_DIR="openwrt/bin/packages/aarch64_cortex-a53"
+          BUILD_DIR="openwrt/build_dir/target-aarch64_cortex-a53_musl/linux-qualcommax_ipq60xx"
+
+          rm -rf output
+          mkdir -p output/docker-offline
+
+          echo ">>> 1. 核查内核体积是否严格 <= 6.00 MiB (0:HLOS 分区上限)"
+          KERNEL_ITB=$(find "$BUILD_DIR" -maxdepth 1 -type f -name '*jdcloud_re-ss-01*uImage.itb' | head -n 1 || true)
+          if [ -n "$KERNEL_ITB" ]; then
+            KSIZE=$(stat -c%s "$KERNEL_ITB")
+            KMB=$(awk "BEGIN{printf \"%.2f\", $KSIZE/1048576}")
+            echo "内核 FIT 镜像: $(basename "$KERNEL_ITB") = ${KSIZE} bytes (${KMB} MiB / 6.00 MiB)"
+            if [ "$KSIZE" -gt 6291456 ]; then
+              echo "❌ 内核体积超过 6.00 MiB！请勾选 use_lzma_kernel=true 重新编译！"
+              exit 1
+            fi
+          fi
+
+          echo ">>> 2. 收集亚瑟专属固件与校验文件"
+          find "$TARGET_DIR" -maxdepth 1 -type f \
+            \( -name '*jdcloud_re-ss-01*.bin' -o -name '*.manifest' -o -name 'sha256sums' \) \
+            -exec cp {} output/ \;
+          cp openwrt/.config output/build.config
+
+          echo ">>> 3. 终检 manifest 确认最终产物内包含关键驱动与插件"
+          MANIFEST=$(find output -maxdepth 1 -type f -name '*.manifest' | head -n 1)
+          if [ -n "$MANIFEST" ]; then
+            for pkg in kmod-usb-acm kmod-nft-tproxy kmod-tun kmod-sched-cake sqm-scripts-nss luci-app-passwall2 sing-box luci-app-mosdns dufs luci-theme-argon; do
+              grep -q "^${pkg} " "$MANIFEST" || {
+                echo "❌ 最终固件 manifest 中缺失: $pkg"
+                exit 1
+              }
+            done
+            echo "✅ 最终固件 manifest 关键包核验全部通过！"
+          fi
+
+          echo ">>> 4. 打包 Docker 离线安装包 (平时不安装，将来需要时直接离线装)"
+          find "$PKG_DIR" "$TARGET_DIR/packages" -type f \
+            \( -name 'docker*' -o -name 'containerd*' -o -name 'runc*' -o -name 'tini*' -o -name 'libseccomp*' -o -name 'btrfs-progs*' \) \
+            \( -name '*.apk' -o -name '*.ipk' \) \
+            -exec cp {} output/docker-offline/ \; 2>/dev/null || true
+
+          if [ -n "$(ls -A output/docker-offline 2>/dev/null)" ]; then
+            tar -czf output/docker-offline-pkgs.tar.gz -C output/docker-offline .
+            echo "已打包 Docker 离线包: $(ls -1 output/docker-offline | tr '\n' ' ')"
+          fi
+          rm -rf output/docker-offline
+
+          echo ">>> 最终产物列表:"
+          ls -lh output/
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: JDCloud-AX1800Pro-${{ steps.resolve.outputs.ref }}-${{ steps.resolve.outputs.build_date }}
+          path: output/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: inputs.publish_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: arthur-${{ steps.resolve.outputs.ref }}-${{ steps.resolve.outputs.build_date }}
+          name: "JDCloud AX1800 Pro (LiBwrt ${{ steps.resolve.outputs.ref }} / ${{ steps.resolve.outputs.build_date }})"
+          body: |
+            ### 京东云无线宝 亚瑟 AX1800 Pro (`jdcloud_re-ss-01`) 精简 NSS 固件
+
+            - **上游源码**：`LiBwrt/LibWrt` @ `${{ steps.resolve.outputs.ref }}` (`${{ env.SOURCE_COMMIT }}`)
+            - **硬件适配**：原版 512MB RAM + 64GB eMMC（**6MB `0:HLOS` + 512MB `rootfs`，无需改 U-Boot 和 GPT**）
+            - **核心特性**：
+              - 高通满血 NSS（512MB 档位优化，裁掉冷门隧道模块）
+              - **PassWall2（单核 `sing-box`）**：本地 Wi-Fi 透明代理 + 回家 VLESS+Reality / Hysteria2 服务端
+              - **MosDNS v5**：国内外分流走不同 DoH
+              - **SQM QoS**：`nssfq_codel`（NSS 硬件队列）+ `CAKE`
+              - **ESP32-C3 USB 通信**：内置 `kmod-usb-acm`（`/dev/ttyACM0`）+ `ch341` / `cp210x` + `socat`
+              - **配套**：`ddns-go` + `acme`（含 DNS API）+ `dufs`（轻量 WebDAV）+ `ttyd` + `Argon` 主题 + `zram-swap`
+              - **Docker 预留**：内核依赖已内置，本体打包在 `docker-offline-pkgs.tar.gz` 中（平时 0 内存占用）
+            - **默认管理后台**：`http://192.168.10.1`（用户名 `root`，密码默认为空）
+
+            > ⚠️ **首次跨固件刷机**：建议断电按住 Reset 进现有 `uboot2.0` Web 后台（`192.168.1.1`），**仅通过 `Firmware update` 上传 `*-squashfs-factory.bin`**（不要动 U-Boot/GPT/ART/CDT）。后续同分支升级在 LuCI 上传 `*-squashfs-sysupgrade.bin` 即可。
+          files: |
+            output/*
+          fail_on_unmatched_files: true
+          make_latest: true
